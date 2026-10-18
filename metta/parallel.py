@@ -81,10 +81,13 @@ Guarantees:
   - every worker releases its engine on close, including after an exception
     [tested test_close_releases_every_engine]
   - a pool that fails to start, because a worker's thread could not start or
-    the constructor was interrupted at its barrier, joins every worker it had
-    started before the error reaches the caller, so a retry starts clean
+    the constructor was interrupted, at its barrier or inside Thread.start()
+    after the worker's thread began, joins every worker that attached an
+    engine before the error reaches the caller, and a worker that begins after
+    the failure returns without attaching one, so a retry starts clean
     [tested: test_a_worker_thread_that_cannot_start_leaves_no_worker_running,
-    test_an_interrupted_start_leaves_no_worker_running]
+    test_an_interrupted_start_leaves_no_worker_running,
+    test_a_start_interrupted_after_a_launch_joins_that_worker]
   - every Python and engine-backed spawn call snapshots ContextVars at launch,
     including EnginePool's OS-thread jobs [tested:
     test_context_snapshot_crosses_every_spawn_door_including_thread_workers;
@@ -471,6 +474,7 @@ class EnginePool(_FanOut):
         self._state_lock = threading.Lock()
         self._closed = False
         self._started: list[threading.Thread] = []
+        self._abandoned = False
         self._ready = threading.Barrier(workers + 1, timeout=60)
         self._start_error: BaseException | None = None
         self._start()
@@ -483,46 +487,69 @@ class EnginePool(_FanOut):
     # ------------------------------------------------------------------ startup
 
     # am[implements a-integrate-pool-partial-start-cleanup-1018@ffccc8]
+    # am[implements a-integrate-pool-post-launch-interrupt-1018@333506]
     def _start(self) -> None:
         # A start can stop before every worker reaches the barrier: a worker's
-        # Thread.start() raises "can't start new thread", or the caller is
-        # interrupted while it waits. The workers already started would then
-        # wait out the barrier's 60 s with their engines attached, and a caller
-        # retrying at once would start a second set beside them. Breaking the
-        # barrier sends each of them back out through engine_thread(), and
-        # close() joins them before the error reaches the caller.
+        # Thread.start() raises "can't start new thread", a worker cannot
+        # attach its engine, or the caller is interrupted, at the barrier or
+        # inside Thread.start() after the worker's thread already runs. The
+        # workers already running would then wait out the barrier's 60 s with
+        # their engines attached, and a caller retrying at once would start a
+        # second set beside them. So the constructor never records a worker
+        # itself, which an interrupt between a launch and its record would
+        # defeat: each worker records itself in _started before it attaches,
+        # and _abandon_start() joins whatever is recorded.
         try:
             for index in range(self._workers):
-                thread = threading.Thread(
+                threading.Thread(
                     target=self._worker,
                     name=f"metta-pool-{index}",
                     daemon=True,
-                )
-                thread.start()
-                self._started.append(thread)
+                ).start()
             self._ready.wait()
         except threading.BrokenBarrierError as exc:
-            self.close()
+            self._abandon_start()
             msg = "a pool worker could not attach its Prolog engine"
             raise MettaError(
                 msg
             ) from self._start_error or exc
         except BaseException:
-            self._ready.abort()
-            self.close()
+            self._abandon_start()
             raise
         if self._start_error is not None:
             failure = self._start_error
-            self.close()
+            self._abandon_start()
             msg = "a pool worker could not attach its Prolog engine"
             raise MettaError(msg) from failure
 
-    def _worker(self) -> None:
-        """Attach one engine, then serve the queue until the stop sentinel.
+    # am[implements a-integrate-pool-post-launch-interrupt-1018@333506]
+    def _abandon_start(self) -> None:
+        """End a start that failed, joining every worker that recorded itself.
 
-        engine_thread() owns the attachment, so the engine is released on
-        every exit path including an exception escaping the loop.
+        Under the state lock, where workers record themselves, no worker can
+        record itself after the gate closes, so every worker that attached an
+        engine is in _started. Breaking the barrier sends each one back out
+        through engine_thread(), and close() joins them.
         """
+        with self._state_lock:
+            self._abandoned = True
+        self._ready.abort()
+        self.close()
+
+    # am[implements a-integrate-pool-post-launch-interrupt-1018@333506]
+    def _worker(self) -> None:
+        """Record this worker, attach one engine, then serve the queue until the stop sentinel.
+
+        The record comes first and only while the start is not abandoned, so
+        a worker of a start that failed either is joined by _abandon_start()
+        or returns here without an engine. engine_thread() owns the
+        attachment, so the engine is released on every exit path including an
+        exception escaping the loop.
+        """
+        with self._state_lock:
+            if self._abandoned:
+                return
+            self._started.append(threading.current_thread())
         try:
             with engine_thread():
                 try:
