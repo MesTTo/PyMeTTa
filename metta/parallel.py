@@ -80,6 +80,11 @@ Guarantees:
     commit=39092863ae34184a9f955f185ff57c1ff177ec40]
   - every worker releases its engine on close, including after an exception
     [tested test_close_releases_every_engine]
+  - a pool that fails to start, because a worker's thread could not start or
+    the constructor was interrupted at its barrier, joins every worker it had
+    started before the error reaches the caller, so a retry starts clean
+    [tested: test_a_worker_thread_that_cannot_start_leaves_no_worker_running,
+    test_an_interrupted_start_leaves_no_worker_running]
   - every Python and engine-backed spawn call snapshots ContextVars at launch,
     including EnginePool's OS-thread jobs [tested:
     test_context_snapshot_crosses_every_spawn_door_including_thread_workers;
@@ -477,16 +482,24 @@ class EnginePool(_FanOut):
 
     # ------------------------------------------------------------------ startup
 
+    # am[implements a-integrate-pool-partial-start-cleanup-1018@ffccc8]
     def _start(self) -> None:
-        for index in range(self._workers):
-            thread = threading.Thread(
-                target=self._worker,
-                name=f"metta-pool-{index}",
-                daemon=True,
-            )
-            thread.start()
-            self._started.append(thread)
+        # A start can stop before every worker reaches the barrier: a worker's
+        # Thread.start() raises "can't start new thread", or the caller is
+        # interrupted while it waits. The workers already started would then
+        # wait out the barrier's 60 s with their engines attached, and a caller
+        # retrying at once would start a second set beside them. Breaking the
+        # barrier sends each of them back out through engine_thread(), and
+        # close() joins them before the error reaches the caller.
         try:
+            for index in range(self._workers):
+                thread = threading.Thread(
+                    target=self._worker,
+                    name=f"metta-pool-{index}",
+                    daemon=True,
+                )
+                thread.start()
+                self._started.append(thread)
             self._ready.wait()
         except threading.BrokenBarrierError as exc:
             self.close()
@@ -494,6 +507,10 @@ class EnginePool(_FanOut):
             raise MettaError(
                 msg
             ) from self._start_error or exc
+        except BaseException:
+            self._ready.abort()
+            self.close()
+            raise
         if self._start_error is not None:
             failure = self._start_error
             self.close()
